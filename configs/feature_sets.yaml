@@ -1,0 +1,8 @@
+# Offline experiments select the feature definitions and their order.
+# Values update continuously; weekly retraining initially reuses this selection.
+feature_sets:
+  offline_selected:
+    feature_version: "TODO"
+    ordered_feature_names: []
+    # TODO: Specify customer and terminal features after offline selection.
+    # TODO: Keep batch, streaming, and model-package feature versions aligned.

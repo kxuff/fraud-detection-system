@@ -1,0 +1,49 @@
+# Local secrets (retain the dummy example).
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.aws/
+
+# Python and packaging outputs.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# Local datasets and model packages; retain empty directory markers.
+data/**
+!data/**/
+!data/**/.gitkeep
+artifacts/**
+!artifacts/**/
+!artifacts/**/.gitkeep
+*.csv
+*.parquet
+*.pickle
+*.pkl
+*.joblib
+*.onnx
+*.pt
+*.pth
+*.h5
+*.keras
+*.bin
+
+# Streaming state and generated outputs.
+checkpoints/
+logs/
+*.log
+outputs/
+reports/
+.streamlit/secrets.toml

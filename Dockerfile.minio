@@ -1,0 +1,22 @@
+# Official MinIO image tags were unavailable on Docker Hub and Quay when checked.
+# Build fixed upstream releases; both binaries share one runtime image.
+FROM golang:1.24.2-bookworm AS minio-build
+WORKDIR /build
+RUN git clone --depth 1 --branch RELEASE.2025-04-22T22-12-26Z https://github.com/minio/minio.git .
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/minio .
+
+FROM golang:1.24.2-bookworm AS mc-build
+WORKDIR /build
+RUN git clone --depth 1 --branch RELEASE.2025-04-16T18-13-26Z https://github.com/minio/mc.git .
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/mc .
+
+FROM debian:12.10-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --create-home minio \
+    && mkdir /data && chown minio:minio /data
+COPY --from=minio-build /out/minio /usr/local/bin/minio
+COPY --from=mc-build /out/mc /usr/local/bin/mc
+USER minio
+ENTRYPOINT ["minio"]

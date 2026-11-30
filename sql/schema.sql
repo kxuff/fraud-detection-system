@@ -1,0 +1,4 @@
+-- Placeholder only: no database objects are created by this file.
+-- TODO: Define PostgreSQL tables for predictions, alerts, delayed feedback,
+-- and evaluation metrics, including transaction identifiers and model versions.
+-- TODO: Define keys and indexes once persistence and replay contracts are settled.

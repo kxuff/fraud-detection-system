@@ -1,0 +1,44 @@
+# Example settings only; configuration loading is not implemented.
+# Date ranges are inclusive simulated dates. Local paths are repository-relative;
+# s3a:// paths refer to the existing MinIO buckets and object prefixes.
+timeline:
+  historical_start_date: "2018-04-01"
+  historical_end_date: "2018-05-31"
+  initial_training_start_date: "2018-05-01"
+  initial_training_end_date: "2018-05-07"
+  validation_start_date: "2018-05-15"
+  validation_end_date: "2018-05-21"
+  streaming_start_date: "2018-06-01"
+
+feedback:
+  label_delay_days: 7
+  # available_at = original transaction_time + label_delay_days (simulated days).
+  # Publish only when available_at <= the shared simulated clock; never sleep
+  # for seven wall-clock days. Training/evaluation also require availability <= cutoff.
+
+replay:
+  # Simulated seconds per wall-clock second; both producers share this clock.
+  speed_multiplier: 1.0
+
+training:
+  retraining_interval_days: 7
+  # TODO: Supply an explicit simulated cutoff for every training run.
+
+storage:
+  raw_path: "data/raw"
+  bronze_path: "s3a://bronze/events"
+  silver_path: "s3a://silver/events"
+  gold_path: "s3a://gold"
+  gold_features_path: "s3a://gold/features"
+  gold_predictions_path: "s3a://gold/predictions"
+  quarantine_path: "s3a://bronze/quarantine"
+  checkpoint_path: "checkpoints"
+
+features:
+  config_path: "configs/feature_sets.yaml"
+  selected_set: "offline_selected"
+
+model:
+  artifact_path: "artifacts/models/provisional"
+  provisional: true
+  # Package must include model, ordered feature names, threshold, feature version.
