@@ -7,6 +7,15 @@ name = "fraud-detection-system"
 version = "0.1.0"
 description = "Graduation thesis: real-time fraud detection based on feature representations."
 readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "confluent-kafka>=2.3,<3",
+    "pandas>=2.0,<4",
+    "python-dotenv>=1.0,<2",
+]
+
+[project.scripts]
+fraud-produce-transactions = "fraud_detection.producers.transaction_producer:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

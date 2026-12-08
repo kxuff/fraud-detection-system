@@ -20,6 +20,9 @@ x-spark-common: &spark-common
     AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
     AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
     AWS_DEFAULT_REGION: us-east-1
+    KAFKA_BOOTSTRAP_SERVERS: broker:29092
+    KAFKA_EVENTS_TOPIC: ${KAFKA_EVENTS_TOPIC:-fraud.events}
+    BRONZE_TRIGGER_SECONDS: ${BRONZE_TRIGGER_SECONDS:-5}
   entrypoint:
     - /bin/bash
     - -ec
@@ -35,6 +38,7 @@ x-spark-common: &spark-common
   volumes:
     - ./data:/opt/spark/data
     - ./spark_jobs:/opt/spark-apps
+    - ./src/fraud_detection:/opt/spark-apps/fraud_detection:ro
     - ./spark-defaults.cfg:/opt/spark/conf/spark-defaults.cfg:ro
     - spark_checkpoints:/opt/spark/checkpoints
     - spark_ivy:/opt/spark/ivy

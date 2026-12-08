@@ -25,6 +25,7 @@ htmlcov/
 data/**
 !data/**/
 !data/**/.gitkeep
+/data/raw/simulated-data-raw/
 artifacts/**
 !artifacts/**/
 !artifacts/**/.gitkeep
