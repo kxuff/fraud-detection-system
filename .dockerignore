@@ -1,0 +1,12 @@
+.git
+.venv*
+venv
+data
+artifacts
+notebooks
+experiment_outputs
+checkpoints
+logs
+**/__pycache__
+.env
+.aws

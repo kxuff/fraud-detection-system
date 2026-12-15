@@ -1,4 +1,4 @@
-"""Append Kafka transaction events and source metadata to MinIO Bronze."""
+"""Append Kafka transaction and feedback events and source metadata to MinIO Bronze."""
 
 import argparse
 import logging
@@ -19,14 +19,26 @@ EVENT_SCHEMA = """
 """
 
 
+FEEDBACK_SCHEMA = EVENT_SCHEMA.replace("amount DOUBLE", "tx_fraud INT, available_at STRING")
+
+
 def bronze_transactions(kafka: DataFrame) -> DataFrame:
+    return route(kafka, "transaction")
+
+
+def bronze_feedback(kafka: DataFrame) -> DataFrame:
+    return route(kafka, "feedback")
+
+
+def route(kafka, kind):
+    schema = EVENT_SCHEMA if kind == "transaction" else FEEDBACK_SCHEMA
     parsed = kafka.select(
         F.col("value").alias("kafka_value"),
         F.col("value").cast("string").alias("raw_payload"),
         F.col("key").alias("kafka_key"),
         "topic", "partition", "offset",
         F.col("timestamp").alias("kafka_timestamp"),
-    ).withColumn("event", F.from_json("raw_payload", EVENT_SCHEMA, {
+    ).withColumn("event", F.from_json("raw_payload", schema, {
         "mode": "PERMISSIVE", "columnNameOfCorruptRecord": "_corrupt_record",
     })).withColumn("transaction_timestamp", F.try_to_timestamp("event.transaction_time"))
 
@@ -34,8 +46,8 @@ def bronze_transactions(kafka: DataFrame) -> DataFrame:
         F.when(F.col("raw_payload").isNull(), F.lit("null Kafka value"))
         .when(F.col("event").isNull() | F.col("event._corrupt_record").isNotNull(),
               F.lit("invalid JSON or incompatible event field types"))
-        .when(F.col("event.event_type").isNull() | (F.trim("event.event_type") == ""),
-              F.lit("missing event_type"))
+        .when(F.col("event.event_type").isNull() | ~F.col("event.event_type").isin("transaction", "feedback"),
+              F.lit("missing or unknown event_type"))
     )
     problems = []
     for name in ("event_id", "run_id"):
@@ -54,7 +66,7 @@ def bronze_transactions(kafka: DataFrame) -> DataFrame:
                | (F.col("event.amount") < 0), F.lit("invalid amount")),
     ])
     transaction_error = F.concat_ws("; ", *problems)
-    reason = F.coalesce(envelope_error, transaction_error)
+    reason = envelope_error if kind == "feedback" else F.coalesce(envelope_error, transaction_error)
     failure = F.raise_error(F.concat(
         F.lit("Malformed fraud event at "), F.col("topic"), F.lit("["),
         F.col("partition").cast("string"), F.lit("] offset="),
@@ -63,6 +75,15 @@ def bronze_transactions(kafka: DataFrame) -> DataFrame:
     # Keep validation and routing in one CASE expression so invalid records cannot
     # disappear through a separate event_type filter. A failure stops the batch;
     # Spark does not advance its checkpoint past the malformed event.
+    if kind == "feedback":
+        # Route business errors to Silver, including missing or invalid availability.
+        return parsed.where(F.when(envelope_error.isNotNull(), failure)
+                            .otherwise(F.col("event.event_type") == "feedback")).select(
+            "event.event_id", "event.event_type", "event.run_id", "event.transaction_id",
+            "event.customer_id", "event.terminal_id", "event.transaction_time", "event.tx_fraud",
+            "event.available_at", "event.emitted_at", "raw_payload", "kafka_value", "kafka_key",
+            "topic", "partition", "offset", "kafka_timestamp", F.current_timestamp().alias("ingested_at"),
+            F.to_date(F.try_to_timestamp("event.available_at")).alias("event_date"))
     accepted = (F.when(envelope_error.isNotNull(), failure)
                 .when(F.col("event.event_type") != "transaction", F.lit(False))
                 .when(transaction_error != "", failure)
@@ -107,6 +128,8 @@ def main(argv=None) -> int:
     parser.add_argument("--starting-offsets", choices=("earliest", "latest"),
                         default=os.getenv("KAFKA_STARTING_OFFSETS", "earliest"),
                         help="Applies only to a new checkpoint; restarts resume saved offsets")
+    parser.add_argument("--feedback-output", default="s3a://bronze/feedback/")
+    parser.add_argument("--feedback-checkpoint", default="/opt/spark/checkpoints/bronze-feedback")
     args = parser.parse_args(argv)
     if not math.isfinite(args.trigger_seconds) or args.trigger_seconds <= 0:
         parser.error("--trigger-seconds must be finite and positive")
@@ -114,26 +137,36 @@ def main(argv=None) -> int:
         parser.error("bootstrap servers and topic cannot be empty")
     try:
         validate_paths(args.output, args.checkpoint)
+        validate_paths(args.feedback_output, args.feedback_checkpoint)
+        for a, b in ((args.output, args.feedback_output), (args.checkpoint, args.feedback_checkpoint)):
+            a, b = a.rstrip("/") + "/", b.rstrip("/") + "/"
+            if a.startswith(b) or b.startswith(a):
+                raise ValueError("Transaction and feedback paths must be separate")
     except ValueError as error:
         parser.error(str(error))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     spark = (SparkSession.builder.appName("fraud-kafka-to-bronze")
+             .config("spark.cores.max", "1")
+             .config("spark.executor.cores", "1")
+             .config("spark.executor.memory", "1g")
+             .config("spark.sql.shuffle.partitions", "4")
              .config("spark.sql.session.timeZone", "UTC").getOrCreate())
     try:
-        source = (spark.readStream.format("kafka")
-                  .option("kafka.bootstrap.servers", args.bootstrap_servers)
-                  .option("subscribe", args.topic)
-                  .option("kafka.allow.auto.create.topics", "false")
-                  .option("startingOffsets", args.starting_offsets)
-                  .option("failOnDataLoss", "true").load())
-        LOGGER.info("Ingesting %s -> %s; checkpoint=%s; trigger=%ss",
-                    args.topic, args.output, args.checkpoint, args.trigger_seconds)
-        query = (bronze_transactions(source).writeStream.format("parquet")
-                 .queryName("bronze_transactions").outputMode("append")
-                 .partitionBy("event_date").option("path", args.output)
-                 .option("checkpointLocation", args.checkpoint)
-                 .trigger(processingTime=f"{args.trigger_seconds} seconds").start())
-        query.awaitTermination()
+        for name, transform, output, checkpoint, offsets in (
+            ("bronze_transactions", bronze_transactions, args.output, args.checkpoint, args.starting_offsets),
+            ("bronze_feedback", bronze_feedback, args.feedback_output, args.feedback_checkpoint, "earliest"),
+        ):
+            source = (spark.readStream.format("kafka")
+                      .option("kafka.bootstrap.servers", args.bootstrap_servers)
+                      .option("subscribe", args.topic)
+                      .option("kafka.allow.auto.create.topics", "false")
+                      .option("startingOffsets", offsets)
+                      .option("failOnDataLoss", "true").load())
+            LOGGER.info("%s -> %s checkpoint=%s initial offsets=%s", args.topic, output, checkpoint, offsets)
+            (transform(source).writeStream.format("parquet").queryName(name).outputMode("append")
+             .partitionBy("event_date").option("path", output).option("checkpointLocation", checkpoint)
+             .trigger(processingTime=f"{args.trigger_seconds} seconds").start())
+        spark.streams.awaitAnyTermination()
     except Exception:
         LOGGER.exception("Bronze ingestion stopped; checkpoint retained at %s", args.checkpoint)
         raise

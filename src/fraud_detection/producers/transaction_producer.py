@@ -1,18 +1,26 @@
-"""Replay one FDH daily pickle as label-free Kafka transaction events."""
+"""Replay FDH transactions with optional delayed feedback."""
 
 import argparse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from heapq import merge
+from collections import Counter
 import json
 import logging
 import math
 import os
 from pathlib import Path
+import sys
 import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pandas as pd
 from dotenv import load_dotenv
 
+# Keep direct script invocation working in a checkout without an editable install.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from fraud_detection.producers.feedback_producer import feedback_rows, feedback_event
 
 LOGGER = logging.getLogger(__name__)
 SOURCE_COLUMNS = (
@@ -68,8 +76,28 @@ def transaction_event(row, run_id: str) -> dict:
     }
 
 
-def publish_transactions(frame, *, bootstrap_servers: str, topic: str,
-                         run_id: str, rate: float) -> int:
+def replay_rows(args, start, end):
+    day = start.date()
+    remaining = args.limit
+    while day < end.date():
+        frame = load_transactions(args.dataset_path, day, remaining)
+        tx = ((r.TX_DATETIME, "transaction", r) for r in frame.itertuples(index=False))
+        labels = feedback_rows(args.dataset_path, day, args.delay_days) if args.with_feedback else ()
+        # Stable merge gives transactions priority on ties, then feedback, each sorted by ID.
+        yield from merge(tx, labels, key=lambda item: item[0])
+        if remaining is not None:
+            remaining -= len(frame)
+            if not remaining:
+                return
+        day += timedelta(days=1)
+
+
+def publish_transactions(frame, *, bootstrap_servers, topic, run_id, rate):
+    rows = ((r.TX_DATETIME, "transaction", r) for r in frame.itertuples(index=False))
+    return publish(rows, bootstrap_servers, topic, run_id, rate, "fixed_rate", 450, None, None)
+
+
+def publish(rows, bootstrap_servers, topic, run_id, rate, mode, speed, start, end):
     from confluent_kafka import Producer
 
     producer = Producer({
@@ -81,52 +109,78 @@ def publish_transactions(frame, *, bootstrap_servers: str, topic: str,
         "delivery.timeout.ms": 30000,
         "request.timeout.ms": 10000,
     })
-    acknowledged = 0
+    queued, delivered = Counter(), Counter()
     failures = 0
+    origin = next_send = time.monotonic()
+    next_log = origin + 10
+    simulated = start
+    lag = peak = 0.0
 
-    def delivered(error, message):
-        nonlocal acknowledged, failures
+    def report(final=False):
+        nonlocal next_log
+        now = time.monotonic()
+        elapsed = max(now - origin, 1e-9)
+        current = min(end, start + timedelta(seconds=elapsed * speed)) if mode == "event_time" else simulated
+        LOGGER.info("%s mode=%s speed=%s rate=%s run_id=%s interval=[%s,%s) simulated_time=%s "
+                    "queued_tx=%d queued_feedback=%d delivered_tx=%d delivered_feedback=%d "
+                    "tx/s=%.2f feedback/s=%.2f lag_s=%.4f peak_lag_s=%.4f errors=%d",
+                    "summary" if final else "progress", mode, speed if mode == "event_time" else "-",
+                    rate if mode == "fixed_rate" else "-", run_id, start, end, current,
+                    queued["transaction"], queued["feedback"], delivered["transaction"], delivered["feedback"],
+                    delivered["transaction"]/elapsed, delivered["feedback"]/elapsed, lag, peak, failures)
+        next_log = now + 10
+
+    def acknowledge(kind, error, message):
+        nonlocal failures
         if error is not None:
             failures += 1
-            LOGGER.error("Delivery failed: topic=%s key=%r error=%s",
-                         message.topic(), message.key(), error)
+            LOGGER.error("Delivery failed: topic=%s key=%r error=%s", message.topic(), message.key(), error)
         else:
-            acknowledged += 1
-            LOGGER.debug("Acknowledged %s[%s] offset=%s", message.topic(),
-                         message.partition(), message.offset())
+            delivered[kind] += 1
 
-    next_send = time.monotonic()
     remaining = 0
     try:
-        for row in frame.itertuples(index=False):
-            while time.monotonic() < next_send and not failures:
-                producer.poll(min(0.1, max(0, next_send - time.monotonic())))
+        for timestamp, kind, row in rows:
+            target = (origin + (timestamp - start).total_seconds() / speed
+                      if mode == "event_time" else next_send)
+            while not failures:
+                now = time.monotonic()
+                if now >= next_log:
+                    report()
+                if now >= target:
+                    break
+                time.sleep(min(0.1, target - now))
+                producer.poll(0)
             if failures:
                 raise RuntimeError("Kafka delivery failed; stopping replay")
-            event = transaction_event(row, run_id)
+            simulated = timestamp
+            event = (transaction_event(row, run_id) if kind == "transaction"
+                     else feedback_event(row, run_id, timestamp))
             payload = json.dumps(event, allow_nan=False, separators=(",", ":")).encode("utf-8")
             deadline = time.monotonic() + 30
             while True:
                 try:
                     producer.produce(topic, key=str(event["terminal_id"]).encode("utf-8"),
-                                     value=payload, on_delivery=delivered)
+                                     value=payload, on_delivery=lambda e, m, k=kind: acknowledge(k, e, m))
                     break
                 except BufferError:
                     producer.poll(0.1)
                     if failures or time.monotonic() >= deadline:
                         raise RuntimeError("Kafka delivery queue remained full or delivery failed")
+                    event["emitted_at"] = datetime.now(timezone.utc).isoformat()
+                    payload = json.dumps(event, allow_nan=False, separators=(",", ":")).encode("utf-8")
             producer.poll(0)
-            next_send = max(next_send, time.monotonic()) + (1 / rate if rate else 0)
+            queued[kind] += 1
+            lag = max(0.0, time.monotonic() - target)
+            peak = max(peak, lag)
+            if mode == "fixed_rate" and kind == "transaction":
+                next_send = time.monotonic() + (1 / rate if rate else 0)
     finally:
-        # Also drain queued events after an error or Ctrl+C.
         remaining = producer.flush(35)
-        LOGGER.info("run_id=%s acknowledged=%d failed=%d undelivered=%d",
-                    run_id, acknowledged, failures, remaining)
-        if remaining:
-            LOGGER.error("Kafka flush timed out with %d undelivered events", remaining)
+        report(final=True)
     if failures or remaining:
         raise RuntimeError(f"Kafka delivery incomplete: failed={failures}, undelivered={remaining}")
-    return acknowledged
+    return delivered["transaction"]
 
 
 def main(argv=None) -> int:
@@ -143,7 +197,20 @@ def main(argv=None) -> int:
     parser.add_argument("--bootstrap-servers", default=os.getenv(
         "KAFKA_BOOTSTRAP_SERVERS", "localhost:19092"))
     parser.add_argument("--topic", default=os.getenv("KAFKA_EVENTS_TOPIC", "fraud.events"))
+    parser.add_argument("--end-date", type=date.fromisoformat, default=os.getenv("FDH_REPLAY_END_DATE") or None)
+    parser.add_argument("--mode", choices=("fixed_rate", "event_time"), default=os.getenv("REPLAY_MODE", "fixed_rate"))
+    parser.add_argument("--speed-factor", type=float, default=os.getenv("REPLAY_SPEED_FACTOR", "450"))
+    parser.add_argument("--delay-days", type=int, default=os.getenv("FEEDBACK_DELAY_DAYS", "7"))
+    parser.add_argument("--with-feedback", action="store_true")
     args = parser.parse_args(argv)
+    start = datetime.combine(args.date, datetime.min.time())
+    end = datetime.combine(args.end_date or args.date, datetime.min.time()) + timedelta(days=1)
+    if args.mode not in ("fixed_rate", "event_time") or end <= start or args.delay_days < 0:
+        parser.error("Invalid replay mode, date range or delay")
+    if not math.isfinite(args.speed_factor) or args.speed_factor <= 0:
+        parser.error("--speed-factor must be finite and positive")
+    if args.with_feedback and (args.limit is not None or "transformed" in args.dataset_path.resolve().name):
+        parser.error("Coordinated replay requires full raw FDH days without --limit")
     if not math.isfinite(args.rate) or args.rate < 0:
         parser.error("--rate must be finite and nonnegative")
     if args.limit is not None and args.limit < 0:
@@ -152,10 +219,9 @@ def main(argv=None) -> int:
         parser.error("run ID, topic, and bootstrap servers cannot be empty")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        frame = load_transactions(args.dataset_path, args.date, args.limit)
-        LOGGER.info("Publishing %d transactions to %s; run_id=%s", len(frame), args.topic, args.run_id)
-        publish_transactions(frame, bootstrap_servers=args.bootstrap_servers, topic=args.topic,
-                             run_id=args.run_id, rate=args.rate)
+        LOGGER.info("Starting %s run_id=%s topic=%s interval=[%s,%s)", args.mode, args.run_id, args.topic, start, end)
+        publish(replay_rows(args, start, end), args.bootstrap_servers, args.topic, args.run_id,
+                args.rate, args.mode, args.speed_factor, start, end)
     except KeyboardInterrupt:
         LOGGER.warning("Replay interrupted")
         return 130

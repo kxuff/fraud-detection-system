@@ -1,6 +1,8 @@
 """Normalize committed Bronze transactions into Silver and quarantine rejects."""
 
 import argparse
+from datetime import datetime
+from fraud_detection.streaming.feedback import normalize_feedback
 import logging
 import math
 import os
@@ -29,7 +31,7 @@ SILVER_COLUMNS = (
 )
 
 
-def normalize_transactions(bronze: DataFrame) -> DataFrame:
+def normalize_transactions(bronze: DataFrame, *, require_emitted_at: bool = True) -> DataFrame:
     """Retain the original Bronze record alongside normalized fields and errors.
 
     The session uses UTC: naive FDH times keep their wall time, while explicit
@@ -49,7 +51,12 @@ def normalize_transactions(bronze: DataFrame) -> DataFrame:
                        F.lit(f"missing {name}")) for name in IDENTIFIERS]
     problems.extend([
         F.when(F.col("transaction_time").isNull(), F.lit("invalid transaction_time")),
-        F.when(F.col("emitted_at").isNull(), F.lit("invalid emitted_at")),
+    ])
+    # Local historical files have no producer emission time. Keep it null while
+    # applying the same business-field and quarantine rules as the stream.
+    if require_emitted_at:
+        problems.append(F.when(F.col("emitted_at").isNull(), F.lit("invalid emitted_at")))
+    problems.extend([
         F.when(F.col("amount").isNull() | F.isnan("amount")
                | (F.abs(F.col("amount")) == F.lit(float("inf"))),
                F.lit("invalid amount: expected a finite number")),
@@ -95,8 +102,30 @@ def validate_paths(source: str, output: str, quarantine: str, checkpoint: str):
         raise ValueError("Silver paths must not overlap the Bronze ingestion checkpoint")
 
 
+FEEDBACK_SCHEMA = BRONZE_SCHEMA.replace("amount DOUBLE", "tx_fraud INT, available_at STRING")
+
+
+def feedback_outputs(bronze, delay):
+    rows = normalize_feedback(bronze, delay, datetime(2018, 6, 1), streaming=True)
+    keys = ["run_id", "event_id"]
+    good = rows.where(F.col("rejection_reason") == "")
+    valid = (good.select("event_id", "event_type", "run_id", "transaction_id", "customer_id",
+                         "terminal_id", "transaction_time", "tx_fraud", "available_at", "emitted_at",
+                         "topic", "partition", "offset", "kafka_timestamp", "ingested_at", "event_date")
+             .dropDuplicates(keys))
+    invalid = rows.where(F.col("rejection_reason") != "").select("original", "rejection_reason")
+    # Append-only Silver keeps the first observation. A stateful inner join
+    # flags opposing labels even when they arrive in different batches.
+    zero = good.where("tx_fraud = 0").select(*keys, F.col("original").alias("zero"))
+    one = good.where("tx_fraud = 1").select(*keys, F.col("original").alias("one"))
+    conflicts = zero.join(one, keys).dropDuplicates(keys).select(
+        F.explode(F.array("zero", "one")).alias("original"),
+        F.lit("conflicting labels").alias("rejection_reason"))
+    return valid, invalid.unionByName(conflicts)
+
+
 def start_queries(spark: SparkSession, *, source: str, output: str,
-                  quarantine: str, checkpoint: str, trigger: dict):
+                  quarantine: str, checkpoint: str, trigger: dict, delay=None):
     validate_paths(source, output, quarantine, checkpoint)
     # Fail closed if pointed at a partition/glob or an uninitialized Bronze sink.
     # Otherwise Spark can fall back to listing orphaned, uncommitted Parquet files.
@@ -108,24 +137,29 @@ def start_queries(spark: SparkSession, *, source: str, output: str,
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     spark.conf.set("spark.sql.timestampType", "TIMESTAMP_LTZ")
     spark.conf.set("spark.sql.streaming.fileSource.ignoreMetadata", "false")
-    bronze = (spark.readStream.schema(BRONZE_SCHEMA).format("parquet")
+    bronze = (spark.readStream.schema(BRONZE_SCHEMA if delay is None else FEEDBACK_SCHEMA).format("parquet")
               .option("ignoreCorruptFiles", "false").option("ignoreMissingFiles", "false")
               .load(source))
-    normalized = normalize_transactions(bronze)
-    # Producer UUID5 includes the replay run and transaction ID. State deliberately
-    # has no watermark/expiry: historical replays must not be silently dropped.
-    # This keeps one payload per key; it does not detect conflicting payloads.
-    valid = (normalized.where(F.col("rejection_reason") == "").select(*SILVER_COLUMNS)
-             .dropDuplicates(["run_id", "event_id"]))
-    rejected = normalized.where(F.col("rejection_reason") != "").select(
-        "original", "rejection_reason")
+    if delay is not None:
+        valid, rejected = feedback_outputs(bronze, delay)
+        names = ("silver_feedback", "silver_feedback_quarantine")
+    else:
+        names = ("silver_transactions", "silver_quarantine")
+        normalized = normalize_transactions(bronze)
+        # Producer UUID5 includes the replay run and transaction ID. State deliberately
+        # has no watermark/expiry: historical replays must not be silently dropped.
+        # This keeps one payload per key; it does not detect conflicting payloads.
+        valid = (normalized.where(F.col("rejection_reason") == "").select(*SILVER_COLUMNS)
+                 .dropDuplicates(["run_id", "event_id"]))
+        rejected = normalized.where(F.col("rejection_reason") != "").select(
+            "original", "rejection_reason")
     queries = []
     try:
         # Native file sinks have independent commit logs and checkpoints, allowing
         # each branch to resume safely even if the other branch fails mid-batch.
         for name, frame, destination, partitions in (
-            ("silver_transactions", valid, output, ["event_date"]),
-            ("silver_quarantine", rejected, quarantine, []),
+            (names[0], valid, output, ["event_date"]),
+            (names[1], rejected, quarantine, []),
         ):
             writer = (frame.writeStream.format("parquet").queryName(name)
                       .outputMode("append").option("path", destination)
@@ -153,7 +187,10 @@ def main(argv=None) -> int:
         "SILVER_CHECKPOINT_PATH", "/opt/spark/checkpoints/silver-transaction"))
     parser.add_argument("--trigger-seconds", type=float,
                         default=os.getenv("SILVER_TRIGGER_SECONDS", "5"))
+    parser.add_argument("--delay-days", type=int, default=os.getenv("FEEDBACK_DELAY_DAYS", "7"))
     args = parser.parse_args(argv)
+    if args.delay_days < 0:
+        parser.error("Negative feedback delay")
     if not math.isfinite(args.trigger_seconds) or args.trigger_seconds <= 0:
         parser.error("--trigger-seconds must be finite and positive")
     try:
@@ -161,7 +198,12 @@ def main(argv=None) -> int:
     except ValueError as error:
         parser.error(str(error))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    spark = SparkSession.builder.appName("fraud-bronze-to-silver").getOrCreate()
+    spark = (SparkSession.builder.appName("fraud-bronze-to-silver")
+             .config("spark.cores.max", "1")
+             .config("spark.executor.cores", "1")
+             .config("spark.executor.memory", "1g")
+             .config("spark.sql.shuffle.partitions", "4")
+             .getOrCreate())
     queries = []
     try:
         LOGGER.info("Reading %s -> %s; quarantine=%s; checkpoint=%s; UTC; "
@@ -170,6 +212,10 @@ def main(argv=None) -> int:
         queries = start_queries(spark, source=args.source, output=args.output,
                                 quarantine=args.quarantine, checkpoint=args.checkpoint,
                                 trigger={"processingTime": f"{args.trigger_seconds} seconds"})
+        queries.extend(start_queries(
+            spark, source="s3a://bronze/feedback/", output="s3a://silver/feedback/",
+            quarantine="s3a://silver/quarantine/feedback/", checkpoint="/opt/spark/checkpoints/silver-feedback",
+            trigger={"processingTime": f"{args.trigger_seconds} seconds"}, delay=args.delay_days))
         spark.streams.awaitAnyTermination()
     except Exception:
         LOGGER.exception("Silver processing stopped; checkpoints retained at %s", args.checkpoint)

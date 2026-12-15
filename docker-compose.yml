@@ -7,12 +7,21 @@ x-minio-image: &minio-image
     dockerfile: Dockerfile.minio
 
 x-spark-common: &spark-common
-  image: apache/spark:3.5.0
+  image: ${COMPOSE_PROJECT_NAME:-fraud-detection}-spark:3.5.0-b11
+  build:
+    context: .
+    dockerfile: Dockerfile.spark
   # Set named-volume ownership, then drop to the official image's Spark user.
   user: "0:0"
   init: true
-  environment: &spark-environment
+  environment:
     SPARK_CONF_DIR: /tmp/fraud-spark-conf
+    FRAUD_MODEL_DIR: /opt/artifacts/models
+    INFERENCE_ENABLED: ${INFERENCE_ENABLED:-true}
+    INFERENCE_BATCH_SIZE: ${INFERENCE_BATCH_SIZE:-1000}
+    INFERENCE_N_JOBS: ${INFERENCE_N_JOBS:-1}
+    GOLD_PREDICTIONS_PATH: ${GOLD_PREDICTIONS_PATH:-s3a://gold/predictions/}
+    MINIO_ENDPOINT_URL: http://minio:9000
     SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:?Set SPARK_DRIVER_MEMORY in .env}
     SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:?Set SPARK_EXECUTOR_MEMORY in .env}
     SPARK_EXECUTOR_CORES: ${SPARK_EXECUTOR_CORES:?Set SPARK_EXECUTOR_CORES in .env}
@@ -22,6 +31,7 @@ x-spark-common: &spark-common
     AWS_DEFAULT_REGION: us-east-1
     KAFKA_BOOTSTRAP_SERVERS: broker:29092
     KAFKA_EVENTS_TOPIC: ${KAFKA_EVENTS_TOPIC:-fraud.events}
+    FEEDBACK_DELAY_DAYS: ${FEEDBACK_DELAY_DAYS:-7}
     BRONZE_TRIGGER_SECONDS: ${BRONZE_TRIGGER_SECONDS:-5}
   entrypoint:
     - /bin/bash
@@ -37,6 +47,7 @@ x-spark-common: &spark-common
     - --
   volumes:
     - ./data:/opt/spark/data
+    - ./artifacts/models:/opt/artifacts/models:ro
     - ./spark_jobs:/opt/spark-apps
     - ./src/fraud_detection:/opt/spark-apps/fraud_detection:ro
     - ./spark-defaults.cfg:/opt/spark/conf/spark-defaults.cfg:ro
@@ -44,7 +55,70 @@ x-spark-common: &spark-common
     - spark_ivy:/opt/spark/ivy
   restart: unless-stopped
 
+x-predictions: &predictions
+  profiles: [predictions]
+  image: ${COMPOSE_PROJECT_NAME:-fraud-detection}-predictions:1
+  build:
+    context: .
+    dockerfile: Dockerfile.predictions
+  depends_on:
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+
 services:
+  postgres:
+    profiles: [predictions]
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_DB: fraud
+      POSTGRES_PASSWORD: ${FRAUD_POSTGRES_PASSWORD:-}
+      SYNC_PASSWORD: ${FRAUD_SYNC_PASSWORD:-}
+      DASHBOARD_PASSWORD: ${FRAUD_DASHBOARD_PASSWORD:-}
+    volumes:
+      - predictions_pg:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-predictions.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d fraud"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  prediction-sync:
+    <<: *predictions
+    user: "185:185"
+    environment:
+      PGHOST: postgres
+      PGDATABASE: fraud
+      PGUSER: fraud_sync
+      PGPASSWORD: ${FRAUD_SYNC_PASSWORD:-}
+      MINIO_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      AWS_DEFAULT_REGION: us-east-1
+      GOLD_PREDICTIONS_PATH: ${GOLD_PREDICTIONS_PATH:-s3a://gold/predictions/}
+      PREDICTION_SYNC_SECONDS: ${PREDICTION_SYNC_SECONDS:-1}
+    volumes:
+      - ./src:/app/src:ro
+      - spark_checkpoints:/opt/spark/checkpoints:ro
+    entrypoint: ["python", "-m", "fraud_detection.storage.prediction_sync"]
+    command: ["--continuous"]
+
+  dashboard:
+    <<: *predictions
+    environment:
+      PGHOST: postgres
+      PGDATABASE: fraud
+      PGUSER: fraud_dashboard
+      PGPASSWORD: ${FRAUD_DASHBOARD_PASSWORD:-}
+      DASHBOARD_REFRESH_SECONDS: ${DASHBOARD_REFRESH_SECONDS:-1}
+    volumes:
+      - ./dashboard:/app/dashboard:ro
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-18501}:8501"
+    command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.headless=true", "--browser.gatherUsageStats=false", "--theme.base=light", "--theme.primaryColor=#00796B"]
+
   broker:
     image: confluentinc/cp-kafka:7.9.0
     hostname: broker
@@ -164,11 +238,19 @@ services:
   spark-worker:
     <<: *spark-common
     hostname: spark-worker
-    environment:
-      <<: *spark-environment
-      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:?Set SPARK_WORKER_MEMORY in .env}
-      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:?Set SPARK_WORKER_CORES in .env}
-    command: ["org.apache.spark.deploy.worker.Worker", "--host", "spark-worker", "--port", "7078", "--webui-port", "8081", "spark://spark-master:7077"]
+    command:
+      - "org.apache.spark.deploy.worker.Worker"
+      - "--host"
+      - "spark-worker"
+      - "--cores"
+      - "${SPARK_WORKER_CORES:?Set SPARK_WORKER_CORES in .env}"
+      - "--memory"
+      - "${SPARK_WORKER_MEMORY:?Set SPARK_WORKER_MEMORY in .env}"
+      - "--port"
+      - "7078"
+      - "--webui-port"
+      - "8081"
+      - "spark://spark-master:7077"
     ports:
       - "127.0.0.1:${SPARK_WORKER_UI_PORT:?Set SPARK_WORKER_UI_PORT in .env}:8081"
     depends_on:
@@ -181,8 +263,70 @@ services:
       retries: 12
       start_period: 15s
 
+  airflow:
+    profiles: ["batch"]
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    hostname: airflow
+    init: true
+    environment:
+      AIRFLOW_HOME: /opt/airflow/state
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-}
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      AWS_DEFAULT_REGION: us-east-1
+      MINIO_ENDPOINT_URL: http://minio:9000
+      SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:?Set SPARK_DRIVER_MEMORY in .env}
+      SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:?Set SPARK_EXECUTOR_MEMORY in .env}
+      SPARK_EXECUTOR_CORES: ${SPARK_EXECUTOR_CORES:?Set SPARK_EXECUTOR_CORES in .env}
+      SPARK_CORES_MAX: ${SPARK_CORES_MAX:?Set SPARK_CORES_MAX in .env}
+      HISTORY_START_DATE: ${HISTORY_START_DATE:-2018-04-01}
+      HISTORY_END_DATE: ${HISTORY_END_DATE:-2018-05-31}
+      FRAUD_MODEL_DIR: /opt/artifacts/models
+    command:
+      - bash
+      - -ec
+      - |
+        : "$${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}"
+        : "$${AIRFLOW__WEBSERVER__SECRET_KEY:?Set AIRFLOW_SECRET_KEY in .env}"
+        airflow db migrate
+        python /opt/airflow/bootstrap_user.py
+        exec airflow standalone
+    ports:
+      - "127.0.0.1:${AIRFLOW_UI_PORT:-18088}:8080"
+    volumes:
+      - airflow_state:/opt/airflow/state
+      - ./dags:/opt/airflow/dags:ro
+      - ./artifacts/models:/opt/artifacts/models:ro
+      - ./airflow_bootstrap_user.py:/opt/airflow/bootstrap_user.py:ro
+      - ./spark_jobs:/opt/spark-apps:ro
+      - ./src/fraud_detection:/opt/spark-apps/fraud_detection:ro
+      - ./spark-defaults.cfg:/opt/spark/conf/spark-defaults.conf:ro
+      - ${FDH_HISTORY_DATASET_PATH:-./data/raw/simulated-data-raw}:/opt/fdh-history:ro
+    depends_on:
+      spark-worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+
 volumes:
+  predictions_pg:
   kafka_data:
   minio_data:
   spark_checkpoints:
   spark_ivy:
+  airflow_state:

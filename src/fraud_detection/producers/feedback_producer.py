@@ -1,12 +1,33 @@
-"""Availability-gated feedback replay to fraud.events placeholder."""
+"""Delayed labels for the shared transaction replay loop."""
 
-# TODO: Run alongside transaction replay using the same simulated clock and speed.
-# TODO: Set available_at = original transaction_time + feedback.label_delay_days
-#       (default 7 simulated days); publish only when the shared clock >= available_at.
-# TODO: Publish to KAFKA_EVENTS_TOPIC=fraud.events, keyed by terminal_id.
-# TODO: Emit event_id, event_type="feedback", run_id, transaction_id, customer_id,
-#       terminal_id, original transaction_time, emitted_at, actual_label, available_at.
-#       Map the dataset's true label to actual_label; do not replace transaction_time
-#       with available_at. Set emitted_at to actual wall-clock publishing time.
-# TODO: Follow the README event contract; feedback updates labels, not predictions.
-# TODO: Include historical transactions whose labels become available during replay.
+from datetime import datetime, timedelta, timezone
+from uuid import NAMESPACE_URL, uuid5
+
+from fraud_detection.batch.ingest_history import read_day
+
+
+def feedback_rows(root, day, delay):
+    source_day = day - timedelta(days=delay)
+    frame, _ = read_day(root / f"{source_day}.pkl", source_day, feedback=True)
+    for name in ("TRANSACTION_ID", "CUSTOMER_ID", "TERMINAL_ID", "TX_FRAUD"):
+        values = frame[name].astype("int64")
+        if (values < 0).any() or not (values == frame[name]).all():
+            raise ValueError(f"Invalid {name} on {source_day}")
+        frame[name] = values
+    if not frame.TX_FRAUD.isin([0, 1]).all():
+        raise ValueError(f"Invalid feedback label on {source_day}")
+    for row in frame.sort_values(["TX_DATETIME", "TRANSACTION_ID"]).itertuples(index=False):
+        available = row.TX_DATETIME + timedelta(days=delay)
+        if available >= datetime(2018, 6, 1):
+            yield available, "feedback", row
+
+
+def feedback_event(row, run_id, available):
+    return {
+        "event_id": str(uuid5(NAMESPACE_URL, f"{run_id}:feedback:{int(row.TRANSACTION_ID)}")),
+        "event_type": "feedback", "run_id": run_id,
+        "transaction_id": int(row.TRANSACTION_ID), "customer_id": int(row.CUSTOMER_ID),
+        "terminal_id": int(row.TERMINAL_ID), "transaction_time": row.TX_DATETIME.isoformat(),
+        "tx_fraud": int(row.TX_FRAUD), "available_at": available.isoformat(),
+        "emitted_at": datetime.now(timezone.utc).isoformat(),
+    }
